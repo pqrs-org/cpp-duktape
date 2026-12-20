@@ -203,9 +203,15 @@ inline void setup_console(duk_context* ctx, eval_heap_state& heap_state,
             return 0;
           }
 
-          // Raise the Duktape error only after C++ temporaries have been
-          // destroyed.
-          if (!append_console_message(ctx, *log_messages)) {
+          // Keep C++ exceptions inside the callback, and raise Duktape errors
+          // only after C++ temporaries have been destroyed.
+          bool appended = false;
+          try {
+            appended = append_console_message(ctx, *log_messages);
+          } catch (const std::exception&) {
+            return DUK_RET_ERROR;
+          }
+          if (!appended) {
             return duk_error(ctx, DUK_ERR_RANGE_ERROR,
                              "console.log output limit exceeded");
           }
