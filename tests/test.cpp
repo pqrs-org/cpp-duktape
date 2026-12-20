@@ -1,6 +1,7 @@
 #include <boost/ut.hpp>
 #include <chrono>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <pqrs/duktape.hpp>
 
@@ -41,6 +42,26 @@ int main() {
       pqrs::duktape::impl::start_execution_timeout(*context.heap_state);
       expect(duk_peval_string(context.ctx.get(), "1 + 1") == 0);
       expect(duk_get_int(context.ctx.get(), -1) == 2);
+    }
+
+    // A large allocation request must not wrap the memory quota arithmetic.
+    {
+      pqrs::duktape::eval_heap_state state{};
+      auto maximum = std::numeric_limits<decltype(state.base.memory_limit_bytes)>::max();
+      state.base.memory_limit_bytes = maximum;
+      state.base.memory_used_bytes = maximum - 1;
+      expect(pqrs::duktape::impl::alloc(&state, 2) == nullptr);
+      expect(state.base.memory_exceeded == 1);
+
+      state.base.memory_used_bytes = maximum - 2;
+      state.base.memory_exceeded = 0;
+      auto ptr = pqrs::duktape::impl::alloc(&state, 1);
+      expect(ptr != nullptr);
+      if (ptr) {
+        expect(pqrs::duktape::impl::realloc(&state, ptr, 3) == nullptr);
+        expect(state.base.memory_exceeded == 1);
+        pqrs::duktape::impl::free(&state, ptr);
+      }
     }
 
     pqrs::duktape::eval_file_with_fs_access("data/valid.js");

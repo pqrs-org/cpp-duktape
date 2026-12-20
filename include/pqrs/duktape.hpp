@@ -16,6 +16,7 @@
 #include <expected>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <pqrs/string.hpp>
@@ -70,7 +71,9 @@ inline void* alloc(void* udata, duk_size_t size) {
   if (!state) {
     return nullptr;
   }
-  if (state->base.memory_used_bytes + size > state->base.memory_limit_bytes) {
+  if (state->base.memory_used_bytes > state->base.memory_limit_bytes ||
+      size > state->base.memory_limit_bytes - state->base.memory_used_bytes ||
+      size > std::numeric_limits<size_t>::max() - sizeof(size_t)) {
     state->base.memory_exceeded = 1;
     return nullptr;
   }
@@ -106,8 +109,10 @@ inline void* realloc(void* udata, void* ptr, duk_size_t size) {
   auto raw = static_cast<unsigned char*>(ptr) - sizeof(size_t);
   auto old_size = *reinterpret_cast<size_t*>(raw);
 
-  if (state->base.memory_used_bytes - old_size + size >
-      state->base.memory_limit_bytes) {
+  auto retained_bytes = state->base.memory_used_bytes - old_size;
+  if (retained_bytes > state->base.memory_limit_bytes ||
+      size > state->base.memory_limit_bytes - retained_bytes ||
+      size > std::numeric_limits<size_t>::max() - sizeof(size_t)) {
     state->base.memory_exceeded = 1;
     return nullptr;
   }
@@ -118,8 +123,7 @@ inline void* realloc(void* udata, void* ptr, duk_size_t size) {
     return nullptr;
   }
   *static_cast<size_t*>(new_raw) = size;
-  state->base.memory_used_bytes =
-      state->base.memory_used_bytes - old_size + size;
+  state->base.memory_used_bytes = retained_bytes + size;
   return static_cast<unsigned char*>(new_raw) + sizeof(size_t);
 }
 
@@ -365,24 +369,23 @@ eval_file_with_fs_access(const std::filesystem::path& path) noexcept(false) {
   // resolve
   duk_push_c_function(
       ctx,
-      [](duk_context* ctx) {
-        auto module_id = duk_require_string(ctx, 0);
-        auto parent_id = duk_require_string(ctx, 1);
+      [](duk_context* ctx) -> duk_ret_t {
+        const char* module_id = duk_require_string(ctx, 0);
+        const char* parent_id = duk_require_string(ctx, 1);
+        const char* filename = parent_id;
 
-        if (std::string_view("") == parent_id) {
+        if (parent_id[0] == '\0') {
           duk_get_global_string(ctx, "__main");
-          auto filename = std::filesystem::path(duk_to_string(ctx, -1));
+          filename = duk_to_string(ctx, -1);
           duk_pop(ctx);
-
-          duk_push_sprintf(ctx, "%s/%s.js", filename.parent_path().c_str(),
-                           module_id);
-        } else {
-          auto filename = std::filesystem::path(parent_id);
-
-          duk_push_sprintf(ctx, "%s/%s.js", filename.parent_path().c_str(),
-                           module_id);
         }
 
+        // Avoid owning a C++ path across a Duktape call that may longjmp.
+        std::string_view path(filename);
+        auto separator = path.find_last_of('/');
+        auto parent_length = separator == std::string_view::npos ? 0 : separator;
+        duk_push_sprintf(ctx, "%.*s/%s.js", static_cast<int>(parent_length),
+                         filename, module_id);
         return 1;
       },
       DUK_VARARGS);
@@ -391,20 +394,36 @@ eval_file_with_fs_access(const std::filesystem::path& path) noexcept(false) {
   // load
   duk_push_c_function(
       ctx,
-      [](duk_context* ctx) {
-        auto module_id = duk_require_string(ctx, 0);
+      [](duk_context* ctx) -> duk_ret_t {
+        const char* module_id = duk_require_string(ctx, 0);
         duk_get_prop_string(ctx, 2, "filename");
-        auto filename = duk_require_string(ctx, -1);
+        const char* filename = duk_require_string(ctx, -1);
 
-        if (auto result = impl::read_file(filename)) {
-          const auto& code = *result;
-          duk_push_lstring(ctx, reinterpret_cast<const char*>(code.data()),
-                           code.size());
-        } else {
-          duk_type_error(ctx, "cannot find module: %s", module_id);
+        bool push_failed = false;
+        try {
+          // Keep the file contents alive outside the protected Duktape call.
+          // Any Duktape error is caught before the C++ result is destroyed.
+          auto result = impl::read_file(filename);
+          if (result) {
+            auto push_source = [](duk_context* ctx, void* udata) -> duk_ret_t {
+              auto code = static_cast<const std::string*>(udata);
+              duk_push_lstring(ctx, code->data(), code->size());
+              return 1;
+            };
+            if (duk_safe_call(ctx, push_source, &*result, 0, 1) ==
+                DUK_EXEC_SUCCESS) {
+              return 1;
+            }
+            push_failed = true;
+          }
+        } catch (...) {
+          return DUK_RET_ERROR;
         }
 
-        return 1;
+        if (push_failed) {
+          return duk_throw(ctx);
+        }
+        return duk_type_error(ctx, "cannot find module: %s", module_id);
       },
       DUK_VARARGS);
   duk_put_prop_string(ctx, -2, "load");
