@@ -1,0 +1,22 @@
+name: CI
+on:
+  push:
+    branches:
+      - main
+    paths: &ci_paths
+      - '**'
+      - '!.*'
+      - '.gitmodules'
+      - '.github/**'
+      - '!vendor/vendor-package-manager'
+  pull_request:
+    paths: *ci_paths
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Example
+        run: make -C example run
+      - name: Tests
+        run: make -C tests
