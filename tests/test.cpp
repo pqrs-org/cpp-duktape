@@ -1,4 +1,6 @@
 #include <boost/ut.hpp>
+#include <chrono>
+#include <fstream>
 #include <optional>
 #include <pqrs/duktape.hpp>
 
@@ -42,6 +44,41 @@ int main() {
     }
 
     pqrs::duktape::eval_file_with_fs_access("data/valid.js");
+
+    try {
+      pqrs::duktape::eval_file_with_fs_access("data/does_not_exist.js");
+      expect(false);
+    } catch (const pqrs::duktape::eval_error& ex) {
+      expect("javascript error: failed to read file: data/does_not_exist.js"sv ==
+             ex.what());
+    }
+
+    try {
+      pqrs::duktape::eval_file_with_fs_access("data/embedded_nul.js");
+      expect(false);
+    } catch (const pqrs::duktape::eval_error&) {
+    }
+
+    {
+      auto path = std::filesystem::temp_directory_path() /
+                  ("cpp-duktape-oversized-" +
+                   std::to_string(std::chrono::steady_clock::now()
+                                      .time_since_epoch()
+                                      .count()) +
+                   ".js");
+      {
+        std::ofstream stream(path, std::ios::binary);
+        stream.seekp(pqrs::duktape::max_input_bytes);
+        stream.put('x');
+      }
+      try {
+        pqrs::duktape::eval_file_with_fs_access(path);
+        expect(false);
+      } catch (const pqrs::duktape::eval_error& ex) {
+        expect("javascript error: input too large"sv == ex.what());
+      }
+      std::filesystem::remove(path);
+    }
 
     try {
       pqrs::duktape::eval_file_with_fs_access("data/execution_timeout.js");
@@ -178,6 +215,15 @@ console.log('✅🔥👍')
 
       const std::string unpaired_surrogate("\xED\xA0\xBD", 3);
       expect("�"sv == pqrs::string::cesu8_to_utf8(unpaired_surrogate));
+    }
+
+    try {
+      std::string code = "1;";
+      code += '\0';
+      code += "throw new Error('tail');";
+      pqrs::duktape::eval_string_to_json(code);
+      expect(false);
+    } catch (const pqrs::duktape::eval_error&) {
     }
 
     // Return value that cannot be converted to JSON.

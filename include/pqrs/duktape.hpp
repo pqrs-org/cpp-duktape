@@ -13,11 +13,11 @@
 #include <duktape/duk_console.h>
 #include <duktape/duk_module_node.h>
 #include <duktape/duktape.h>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <nlohmann/json.hpp>
-#include <optional>
 #include <pqrs/string.hpp>
 #include <stdexcept>
 #include <string>
@@ -36,19 +36,28 @@ struct eval_heap_state {
 };
 
 namespace impl {
-inline std::optional<std::string> read_file(const std::filesystem::path& path) {
+enum class read_file_error {
+  unreadable,
+  input_too_large,
+};
+
+inline std::expected<std::string, read_file_error>
+read_file(const std::filesystem::path& path) {
   std::error_code error;
   auto size = std::filesystem::file_size(path, error);
-  if (error || size > max_input_bytes) {
-    return std::nullopt;
+  if (error) {
+    return std::unexpected(read_file_error::unreadable);
+  }
+  if (size > max_input_bytes) {
+    return std::unexpected(read_file_error::input_too_large);
   }
   std::ifstream stream(path, std::ios::binary);
   if (!stream) {
-    return std::nullopt;
+    return std::unexpected(read_file_error::unreadable);
   }
   std::string result(static_cast<std::size_t>(size), '\0');
   if (!stream.read(result.data(), result.size())) {
-    return std::nullopt;
+    return std::unexpected(read_file_error::unreadable);
   }
   return result;
 }
@@ -314,101 +323,105 @@ struct eval_string_to_json_result {
 
 inline std::string
 eval_file_with_fs_access(const std::filesystem::path& path) noexcept(false) {
-  if (auto result = impl::read_file(path)) {
-    std::string code = std::move(*result);
-    impl::check_input_size(code);
-
-    auto context = impl::create_context_with_limits();
-    duk_context* ctx = context.ctx.get();
-
-    //
-    // module-node
-    //
-
-    // Note:
-    // `__filename` will be updated in duk_module_node.c when `require()` is
-    // called. Since `__filename` is not set in the entry file, set it here.
-    std::error_code canonical_error;
-    auto canonical_path = std::filesystem::canonical(path, canonical_error);
-    if (canonical_error) {
-      throw eval_error(std::string("failed to get canonical path: ") +
-                       path.string());
+  auto result = impl::read_file(path);
+  if (!result) {
+    if (result.error() == impl::read_file_error::input_too_large) {
+      throw eval_error("javascript error: input too large");
     }
-
-    duk_push_string(ctx, canonical_path.c_str());
-    duk_put_global_string(ctx, "__filename");
-
-    // A custom extension in order to determine whether a script was executed
-    // directly from the command line or loaded with `require()`. Although
-    // setting `require.main` is a more nodejs-compatible method, we take this
-    // method, which does not require any changes to `duk_module_node.c`.
-    duk_push_string(ctx, canonical_path.c_str());
-    duk_put_global_string(ctx, "__main");
-
-    duk_push_object(ctx);
-
-    // resolve
-    duk_push_c_function(
-        ctx,
-        [](duk_context* ctx) {
-          auto module_id = duk_require_string(ctx, 0);
-          auto parent_id = duk_require_string(ctx, 1);
-
-          if (std::string_view("") == parent_id) {
-            duk_get_global_string(ctx, "__main");
-            auto filename = std::filesystem::path(duk_to_string(ctx, -1));
-            duk_pop(ctx);
-
-            duk_push_sprintf(ctx, "%s/%s.js", filename.parent_path().c_str(),
-                             module_id);
-          } else {
-            auto filename = std::filesystem::path(parent_id);
-
-            duk_push_sprintf(ctx, "%s/%s.js", filename.parent_path().c_str(),
-                             module_id);
-          }
-
-          return 1;
-        },
-        DUK_VARARGS);
-    duk_put_prop_string(ctx, -2, "resolve");
-
-    // load
-    duk_push_c_function(
-        ctx,
-        [](duk_context* ctx) {
-          auto module_id = duk_require_string(ctx, 0);
-          duk_get_prop_string(ctx, 2, "filename");
-          auto filename = duk_require_string(ctx, -1);
-
-          if (auto result = impl::read_file(filename)) {
-            const auto& code = *result;
-            duk_push_lstring(ctx, reinterpret_cast<const char*>(code.data()),
-                             code.size());
-          } else {
-            duk_type_error(ctx, "cannot find module: %s", module_id);
-          }
-
-          return 1;
-        },
-        DUK_VARARGS);
-    duk_put_prop_string(ctx, -2, "load");
-
-    duk_module_node_init(ctx);
-
-    //
-    // eval
-    //
-
-    impl::start_execution_timeout(*context.heap_state);
-    if (duk_peval_string(ctx, code.c_str()) != 0) {
-      auto message = impl::build_eval_error_message(*context.heap_state, ctx);
-      throw eval_error(message);
-    }
-
-    return std::move(*context.log_messages);
+    throw eval_error("javascript error: failed to read file: " + path.string());
   }
-  return "";
+
+  std::string code = std::move(*result);
+
+  auto context = impl::create_context_with_limits();
+  duk_context* ctx = context.ctx.get();
+
+  //
+  // module-node
+  //
+
+  // Note:
+  // `__filename` will be updated in duk_module_node.c when `require()` is
+  // called. Since `__filename` is not set in the entry file, set it here.
+  std::error_code canonical_error;
+  auto canonical_path = std::filesystem::canonical(path, canonical_error);
+  if (canonical_error) {
+    throw eval_error(std::string("failed to get canonical path: ") +
+                     path.string());
+  }
+
+  duk_push_string(ctx, canonical_path.c_str());
+  duk_put_global_string(ctx, "__filename");
+
+  // A custom extension in order to determine whether a script was executed
+  // directly from the command line or loaded with `require()`. Although
+  // setting `require.main` is a more nodejs-compatible method, we take this
+  // method, which does not require any changes to `duk_module_node.c`.
+  duk_push_string(ctx, canonical_path.c_str());
+  duk_put_global_string(ctx, "__main");
+
+  duk_push_object(ctx);
+
+  // resolve
+  duk_push_c_function(
+      ctx,
+      [](duk_context* ctx) {
+        auto module_id = duk_require_string(ctx, 0);
+        auto parent_id = duk_require_string(ctx, 1);
+
+        if (std::string_view("") == parent_id) {
+          duk_get_global_string(ctx, "__main");
+          auto filename = std::filesystem::path(duk_to_string(ctx, -1));
+          duk_pop(ctx);
+
+          duk_push_sprintf(ctx, "%s/%s.js", filename.parent_path().c_str(),
+                           module_id);
+        } else {
+          auto filename = std::filesystem::path(parent_id);
+
+          duk_push_sprintf(ctx, "%s/%s.js", filename.parent_path().c_str(),
+                           module_id);
+        }
+
+        return 1;
+      },
+      DUK_VARARGS);
+  duk_put_prop_string(ctx, -2, "resolve");
+
+  // load
+  duk_push_c_function(
+      ctx,
+      [](duk_context* ctx) {
+        auto module_id = duk_require_string(ctx, 0);
+        duk_get_prop_string(ctx, 2, "filename");
+        auto filename = duk_require_string(ctx, -1);
+
+        if (auto result = impl::read_file(filename)) {
+          const auto& code = *result;
+          duk_push_lstring(ctx, reinterpret_cast<const char*>(code.data()),
+                           code.size());
+        } else {
+          duk_type_error(ctx, "cannot find module: %s", module_id);
+        }
+
+        return 1;
+      },
+      DUK_VARARGS);
+  duk_put_prop_string(ctx, -2, "load");
+
+  duk_module_node_init(ctx);
+
+  //
+  // eval
+  //
+
+  impl::start_execution_timeout(*context.heap_state);
+  if (duk_peval_lstring(ctx, code.data(), code.size()) != 0) {
+    auto message = impl::build_eval_error_message(*context.heap_state, ctx);
+    throw eval_error(message);
+  }
+
+  return std::move(*context.log_messages);
 }
 
 inline eval_string_to_json_result
@@ -424,7 +437,7 @@ eval_string_to_json(const std::string& code,
   //
 
   impl::start_execution_timeout(*context.heap_state);
-  if (duk_peval_string(ctx, code.c_str()) != 0) {
+  if (duk_peval_lstring(ctx, code.data(), code.size()) != 0) {
     auto message = impl::build_eval_error_message(*context.heap_state, ctx);
     throw eval_error(message);
   }
