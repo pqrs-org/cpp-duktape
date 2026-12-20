@@ -44,6 +44,22 @@ int main() {
       expect(duk_get_int(context.ctx.get(), -1) == 2);
     }
 
+    // Module initialization must report allocation failure rather than
+    // invoking Duktape's fatal handler.
+    {
+      auto context = pqrs::duktape::impl::create_context_with_limits();
+      auto path = std::filesystem::path(std::string(1024, 'x'));
+      context.heap_state->base.memory_limit_bytes =
+          context.heap_state->base.memory_used_bytes;
+      try {
+        pqrs::duktape::impl::setup_module_node(
+            context.ctx.get(), path, *context.heap_state);
+        expect(false);
+      } catch (const pqrs::duktape::eval_error& error) {
+        expect("javascript error: max memory exceeded"sv == error.what());
+      }
+    }
+
     // A large allocation request must not wrap the memory quota arithmetic.
     {
       pqrs::duktape::eval_heap_state state{};
@@ -245,6 +261,21 @@ console.log('✅🔥👍')
       pqrs::duktape::eval_string_to_json(code);
       expect(false);
     } catch (const pqrs::duktape::eval_error&) {
+    }
+
+    for (const auto& [code, message] :
+         {std::pair{
+              "var value = {}; value.self = value; value;",
+              "javascript error: TypeError: cyclic input"},
+          std::pair{
+              "({toJSON:function(){throw new Error('conversion failed')}})",
+              "javascript error: Error: conversion failed"}}) {
+      try {
+        pqrs::duktape::eval_string_to_json(code);
+        expect(false);
+      } catch (const pqrs::duktape::eval_error& error) {
+        expect(std::string_view(message) == error.what());
+      }
     }
 
     // Return value that cannot be converted to JSON.

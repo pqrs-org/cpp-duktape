@@ -313,6 +313,104 @@ inline void start_execution_timeout(eval_heap_state& heap_state) {
       pqrs_duktape_get_monotonic_ns() + 1000000000ULL;
 }
 
+inline void setup_module_node(duk_context* ctx,
+                              const std::filesystem::path& canonical_path,
+                              eval_heap_state& heap_state) {
+  struct setup_data {
+    const char* filename;
+  };
+  auto setup = [](duk_context* ctx, void* udata) -> duk_ret_t {
+    const char* filename = static_cast<const setup_data*>(udata)->filename;
+    duk_push_string(ctx, filename);
+    duk_put_global_string(ctx, "__filename");
+
+    // A custom extension in order to determine whether a script was executed
+    // directly from the command line or loaded with `require()`. Although
+    // setting `require.main` is a more nodejs-compatible method, we take this
+    // method, which does not require any changes to `duk_module_node.c`.
+    duk_push_string(ctx, filename);
+    duk_put_global_string(ctx, "__main");
+
+    duk_push_object(ctx);
+
+    // resolve
+    duk_push_c_function(
+        ctx,
+        [](duk_context* ctx) -> duk_ret_t {
+          const char* module_id = duk_require_string(ctx, 0);
+          const char* parent_id = duk_require_string(ctx, 1);
+          const char* filename = parent_id;
+
+          if (parent_id[0] == '\0') {
+            duk_get_global_string(ctx, "__main");
+            filename = duk_to_string(ctx, -1);
+            duk_pop(ctx);
+          }
+
+          // Avoid owning a C++ path across a Duktape call that may longjmp.
+          std::string_view path(filename);
+          auto separator = path.find_last_of('/');
+          auto parent_length = separator == std::string_view::npos ? 0 : separator;
+          duk_push_sprintf(ctx, "%.*s/%s.js", static_cast<int>(parent_length),
+                           filename, module_id);
+          return 1;
+        },
+        DUK_VARARGS);
+    duk_put_prop_string(ctx, -2, "resolve");
+
+    // load
+    duk_push_c_function(
+        ctx,
+        [](duk_context* ctx) -> duk_ret_t {
+          const char* module_id = duk_require_string(ctx, 0);
+          duk_get_prop_string(ctx, 2, "filename");
+          const char* filename = duk_require_string(ctx, -1);
+
+          bool push_failed = false;
+          try {
+            // Keep the file contents alive outside the protected Duktape call.
+            // Any Duktape error is caught before the C++ result is destroyed.
+            auto result = impl::read_file(filename);
+            if (result) {
+              auto push_source = [](duk_context* ctx, void* udata) -> duk_ret_t {
+                auto code = static_cast<const std::string*>(udata);
+                duk_push_lstring(ctx, code->data(), code->size());
+                return 1;
+              };
+              if (duk_safe_call(ctx, push_source, &*result, 0, 1) ==
+                  DUK_EXEC_SUCCESS) {
+                return 1;
+              }
+              push_failed = true;
+            }
+          } catch (...) {
+            return DUK_RET_ERROR;
+          }
+
+          if (push_failed) {
+            return duk_throw(ctx);
+          }
+          return duk_type_error(ctx, "cannot find module: %s", module_id);
+        },
+        DUK_VARARGS);
+    duk_put_prop_string(ctx, -2, "load");
+
+    duk_module_node_init(ctx);
+    return 0;
+  };
+
+  setup_data data{canonical_path.c_str()};
+  if (duk_safe_call(ctx, setup, &data, 0, 1) != DUK_EXEC_SUCCESS) {
+    auto message = heap_state.base.memory_exceeded
+                       ? "javascript error: max memory exceeded"
+                       : std::string("javascript initialization error: ") +
+                             duk_safe_to_string(ctx, -1);
+    duk_pop(ctx);
+    throw eval_error(message);
+  }
+  duk_pop(ctx);
+}
+
 inline void check_input_size(const std::string& code) {
   if (code.size() > max_input_bytes) {
     throw eval_error("javascript error: input too large");
@@ -340,95 +438,15 @@ eval_file_with_fs_access(const std::filesystem::path& path) noexcept(false) {
   auto context = impl::create_context_with_limits();
   duk_context* ctx = context.ctx.get();
 
-  //
-  // module-node
-  //
-
-  // Note:
-  // `__filename` will be updated in duk_module_node.c when `require()` is
-  // called. Since `__filename` is not set in the entry file, set it here.
+  // The entry file has no __filename yet. Canonicalize it before setting up
+  // module-node so require() can resolve relative modules.
   std::error_code canonical_error;
   auto canonical_path = std::filesystem::canonical(path, canonical_error);
   if (canonical_error) {
     throw eval_error(std::string("failed to get canonical path: ") +
                      path.string());
   }
-
-  duk_push_string(ctx, canonical_path.c_str());
-  duk_put_global_string(ctx, "__filename");
-
-  // A custom extension in order to determine whether a script was executed
-  // directly from the command line or loaded with `require()`. Although
-  // setting `require.main` is a more nodejs-compatible method, we take this
-  // method, which does not require any changes to `duk_module_node.c`.
-  duk_push_string(ctx, canonical_path.c_str());
-  duk_put_global_string(ctx, "__main");
-
-  duk_push_object(ctx);
-
-  // resolve
-  duk_push_c_function(
-      ctx,
-      [](duk_context* ctx) -> duk_ret_t {
-        const char* module_id = duk_require_string(ctx, 0);
-        const char* parent_id = duk_require_string(ctx, 1);
-        const char* filename = parent_id;
-
-        if (parent_id[0] == '\0') {
-          duk_get_global_string(ctx, "__main");
-          filename = duk_to_string(ctx, -1);
-          duk_pop(ctx);
-        }
-
-        // Avoid owning a C++ path across a Duktape call that may longjmp.
-        std::string_view path(filename);
-        auto separator = path.find_last_of('/');
-        auto parent_length = separator == std::string_view::npos ? 0 : separator;
-        duk_push_sprintf(ctx, "%.*s/%s.js", static_cast<int>(parent_length),
-                         filename, module_id);
-        return 1;
-      },
-      DUK_VARARGS);
-  duk_put_prop_string(ctx, -2, "resolve");
-
-  // load
-  duk_push_c_function(
-      ctx,
-      [](duk_context* ctx) -> duk_ret_t {
-        const char* module_id = duk_require_string(ctx, 0);
-        duk_get_prop_string(ctx, 2, "filename");
-        const char* filename = duk_require_string(ctx, -1);
-
-        bool push_failed = false;
-        try {
-          // Keep the file contents alive outside the protected Duktape call.
-          // Any Duktape error is caught before the C++ result is destroyed.
-          auto result = impl::read_file(filename);
-          if (result) {
-            auto push_source = [](duk_context* ctx, void* udata) -> duk_ret_t {
-              auto code = static_cast<const std::string*>(udata);
-              duk_push_lstring(ctx, code->data(), code->size());
-              return 1;
-            };
-            if (duk_safe_call(ctx, push_source, &*result, 0, 1) ==
-                DUK_EXEC_SUCCESS) {
-              return 1;
-            }
-            push_failed = true;
-          }
-        } catch (...) {
-          return DUK_RET_ERROR;
-        }
-
-        if (push_failed) {
-          return duk_throw(ctx);
-        }
-        return duk_type_error(ctx, "cannot find module: %s", module_id);
-      },
-      DUK_VARARGS);
-  duk_put_prop_string(ctx, -2, "load");
-
-  duk_module_node_init(ctx);
+  impl::setup_module_node(ctx, canonical_path, *context.heap_state);
 
   //
   // eval
@@ -466,22 +484,24 @@ eval_string_to_json(const std::string& code,
     return 1;
   };
 
-  nlohmann::json json;
   if (duk_safe_call(ctx, json_encode, nullptr,
                     1, // nargs
                     1  // nrets
-                    ) == DUK_EXEC_SUCCESS) {
+                    ) != DUK_EXEC_SUCCESS) {
+    throw eval_error(impl::build_eval_error_message(*context.heap_state, ctx));
+  }
+
+  nlohmann::json json;
+  duk_size_t len = 0;
+  auto encoded = duk_get_lstring(ctx, -1, &len);
+  if (encoded) {
     try {
-      duk_size_t len = 0;
-      auto s = duk_get_lstring(ctx, -1, &len);
-      if (s && len > 0) {
-        json = nlohmann::json::parse(
-            pqrs::string::cesu8_to_utf8(std::string_view(s, len)), nullptr,
-            true, true);
-      } else {
-        json = nlohmann::json::parse("", nullptr, true, true);
-      }
-    } catch (std::exception& e) {
+      json = nlohmann::json::parse(
+          pqrs::string::cesu8_to_utf8(std::string_view(encoded, len)), nullptr,
+          true, true);
+    } catch (const nlohmann::json::exception& error) {
+      throw eval_error(std::string("javascript error: JSON conversion failed: ") +
+                       error.what());
     }
   }
 
